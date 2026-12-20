@@ -1,0 +1,281 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Ambil source code
+        uses: actions/checkout@v4
+
+      - name: Siapkan Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Siapkan Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Siapkan Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Tulis file skrip build
+        run: |
+          cat > capacitor.config.js <<'END_CFG'
+          const config = {
+            appId: 'com.ambatukam.thetank',
+            appName: 'THE TANK AMBATUKAM',
+            webDir: 'www',
+            backgroundColor: '#0d0f0a',
+            android: {
+              backgroundColor: '#0d0f0a',
+              allowMixedContent: false
+            }
+          };
+
+          module.exports = config;
+          END_CFG
+          cat > make-icons.py <<'END_ICONS'
+          import os
+          from PIL import Image, ImageDraw
+
+          src = Image.open('icon.png').convert('RGB')
+
+          def mask(size):
+              m = Image.new('L', (size * 4, size * 4), 0)
+              ImageDraw.Draw(m).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+              return m.resize((size, size), Image.LANCZOS)
+
+          dens = {'mdpi': (48, 108), 'hdpi': (72, 162), 'xhdpi': (96, 216), 'xxhdpi': (144, 324), 'xxxhdpi': (192, 432)}
+          for d, (l, f) in dens.items():
+              p = f'resources/android/mipmap-{d}'
+              os.makedirs(p, exist_ok=True)
+              src.resize((l, l), Image.LANCZOS).save(f'{p}/ic_launcher.png')
+              r = Image.new('RGB', (l, l), (0, 0, 0)); s = int(l * .84)
+              r.paste(src.resize((s, s), Image.LANCZOS), ((l - s) // 2, (l - s) // 2))
+              o = Image.new('RGBA', (l, l), (0, 0, 0, 0)); o.paste(r, (0, 0), mask(l)); o.save(f'{p}/ic_launcher_round.png')
+              fg = Image.new('RGB', (f, f), (0, 0, 0)); s = int(f * .56)
+              fg.paste(src.resize((s, s), Image.LANCZOS), ((f - s) // 2, (f - s) // 2)); fg.save(f'{p}/ic_launcher_foreground.png')
+          os.makedirs('resources/android/drawable-nodpi', exist_ok=True)
+          src.resize((512, 512), Image.LANCZOS).save('resources/android/drawable-nodpi/splash_logo.png')
+          print('OK: ikon dibuat')
+          END_ICONS
+          cat > prepare-web.js <<'END_PREP'
+          const fs = require('fs');
+          const path = require('path');
+
+          const root = __dirname;
+          const srcHtml = path.join(root, 'THE_TANK_AMBATUKAM.html');
+          const www = path.join(root, 'www');
+          const fail = (m) => { console.error('ERROR: ' + m); process.exit(1); };
+
+          if (!fs.existsSync(srcHtml)) fail('THE_TANK_AMBATUKAM.html tidak ditemukan');
+          let html = fs.readFileSync(srcHtml, 'utf8');
+
+          fs.rmSync(www, { recursive: true, force: true });
+          fs.mkdirSync(path.join(www, 'fonts'), { recursive: true });
+
+          const THREE_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js';
+          if (!html.includes(THREE_CDN)) fail('Tag script Three.js CDN tidak ditemukan di HTML game');
+          const threePkg = path.join(root, 'node_modules', 'three', 'package.json');
+          const threeJs = path.join(root, 'node_modules', 'three', 'build', 'three.min.js');
+          if (!fs.existsSync(threeJs)) fail('node_modules/three/build/three.min.js tidak ada (jalankan npm install)');
+          const threeVer = JSON.parse(fs.readFileSync(threePkg, 'utf8')).version;
+          if (threeVer !== '0.128.0') fail('Versi three harus 0.128.0 (= r128), ditemukan ' + threeVer);
+          fs.copyFileSync(threeJs, path.join(www, 'three.min.js'));
+          html = html.replace(THREE_CDN, 'three.min.js');
+
+          const FONT_LINK = '<link href="https://fonts.googleapis.com/css2?family=Russo+One&display=swap" rel="stylesheet">';
+          const fontDir = path.join(root, 'node_modules', '@fontsource', 'russo-one', 'files');
+          const woff = fs.existsSync(fontDir)
+            ? fs.readdirSync(fontDir).find((f) => /latin-400-normal\.woff2$/.test(f))
+            : null;
+          if (html.includes(FONT_LINK)) {
+            if (woff) {
+              fs.copyFileSync(path.join(fontDir, woff), path.join(www, 'fonts', 'russo-one.woff2'));
+              html = html.replace(
+                FONT_LINK,
+                "<style>@font-face{font-family:'Russo One';font-style:normal;font-weight:400;font-display:swap;src:url(fonts/russo-one.woff2) format('woff2')}</style>"
+              );
+            } else {
+              console.warn('PERINGATAN: file font Russo One tidak ditemukan, memakai font cadangan (Impact).');
+              html = html.replace(FONT_LINK, '');
+            }
+          } else {
+            console.warn('PERINGATAN: tag font Google tidak ditemukan, dilewati.');
+          }
+
+          const leftover = html.match(/(?:src|href)="https?:\/\/[^"]+"/g);
+          if (leftover) fail('Masih ada dependensi internet: ' + leftover.join(', '));
+
+          fs.writeFileSync(path.join(www, 'index.html'), html);
+          console.log('OK: www/index.html, www/three.min.js' + (woff ? ', www/fonts/russo-one.woff2' : '') + ' siap.');
+          END_PREP
+          cat > patch-android.js <<'END_PATCH'
+          const fs = require('fs');
+          const path = require('path');
+
+          const root = __dirname;
+          const main = path.join(root, 'android', 'app', 'src', 'main');
+          const res = path.join(main, 'res');
+          const fail = (m) => { console.error('ERROR: ' + m); process.exit(1); };
+          const walk = (d, cb) => {
+            for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+              const p = path.join(d, e.name);
+              e.isDirectory() ? walk(p, cb) : cb(p);
+            }
+          };
+          const write = (p, c) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, c); };
+          const APP_ID = 'com.ambatukam.thetank';
+
+          if (!fs.existsSync(main)) fail('Folder android/ belum ada (jalankan npx cap add android dulu)');
+
+          const mf = path.join(main, 'AndroidManifest.xml');
+          let m = fs.readFileSync(mf, 'utf8');
+          if (!m.includes('<activity')) fail('Tag <activity> tidak ada di AndroidManifest.xml');
+          m = m.replace(/\s+android:screenOrientation="[^"]*"/g, '')
+               .replace(/\s+android:hardwareAccelerated="[^"]*"/g, '');
+          m = m.replace('<activity', '<activity\n            android:screenOrientation="sensorLandscape"\n            android:hardwareAccelerated="true"');
+          fs.writeFileSync(mf, m);
+
+          write(path.join(res, 'values', 'strings.xml'),
+          `<?xml version='1.0' encoding='utf-8'?>
+          <resources>
+              <string name="app_name">THE TANK AMBATUKAM</string>
+              <string name="title_activity_main">THE TANK AMBATUKAM</string>
+              <string name="package_name">${APP_ID}</string>
+              <string name="custom_url_scheme">${APP_ID}</string>
+          </resources>
+          `);
+
+          let mainActivity = null;
+          walk(path.join(main, 'java'), (p) => { if (p.endsWith('MainActivity.java')) mainActivity = p; });
+          if (!mainActivity) fail('MainActivity.java tidak ditemukan');
+          if (!fs.readFileSync(mainActivity, 'utf8').includes('package ' + APP_ID + ';')) fail('Package MainActivity tidak cocok dengan ' + APP_ID);
+          fs.writeFileSync(mainActivity,
+          `package ${APP_ID};
+
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      getWindow().getAttributes().layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                  }
+                  enterImmersive();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) enterImmersive();
+              }
+
+              private void enterImmersive() {
+                  WindowInsetsControllerCompat c =
+                      WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                  c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                  c.hide(WindowInsetsCompat.Type.systemBars());
+              }
+          }
+          `);
+
+          walk(res, (p) => {
+            const dir = path.basename(path.dirname(p));
+            if (/^ic_launcher/.test(path.basename(p)) && /^(mipmap|drawable)/.test(dir)) fs.rmSync(p);
+          });
+          fs.rmSync(path.join(res, 'values', 'ic_launcher_background.xml'), { force: true });
+          const iconSrc = path.join(root, 'resources', 'android');
+          for (const d of fs.readdirSync(iconSrc)) {
+            if (!d.startsWith('mipmap-')) continue;
+            for (const f of fs.readdirSync(path.join(iconSrc, d))) {
+              write(path.join(res, d, f), fs.readFileSync(path.join(iconSrc, d, f)));
+            }
+          }
+          write(path.join(res, 'values', 'ic_launcher_background.xml'),
+          `<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#000000</color>
+          </resources>
+          `);
+          const adaptive =
+          `<?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background"/>
+              <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+          </adaptive-icon>
+          `;
+          write(path.join(res, 'mipmap-anydpi-v26', 'ic_launcher.xml'), adaptive);
+          write(path.join(res, 'mipmap-anydpi-v26', 'ic_launcher_round.xml'), adaptive);
+
+          walk(res, (p) => { if (path.basename(p) === 'splash.png') fs.rmSync(p); });
+          write(path.join(res, 'drawable-nodpi', 'splash_logo.png'),
+                fs.readFileSync(path.join(iconSrc, 'drawable-nodpi', 'splash_logo.png')));
+          write(path.join(res, 'drawable', 'splash.xml'),
+          `<?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item><color android:color="#000000"/></item>
+              <item><bitmap android:src="@drawable/splash_logo" android:gravity="center"/></item>
+          </layer-list>
+          `);
+
+          console.log('OK: Android dipatch (landscape, fullscreen, nama, ikon, splash).');
+          END_PATCH
+
+      - name: Install dependency
+        run: |
+          echo '{"name":"the-tank-ambatukam","version":"1.0.0","private":true}' > package.json
+          npm install --no-audit --no-fund @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0 three@0.128.0 @fontsource/russo-one@^5.0.0
+
+      - name: Buat ikon dari icon.png
+        run: |
+          pip install pillow
+          python3 make-icons.py
+
+      - name: Siapkan file web (Three.js + font lokal)
+        run: node prepare-web.js
+
+      - name: Buat proyek Android (Capacitor)
+        run: |
+          npx cap add android
+          npx cap sync android
+
+      - name: Atur landscape, fullscreen, nama, ikon
+        run: node patch-android.js
+
+      - name: Build APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Ganti nama APK dan cek isinya
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk THE-TANK-AMBATUKAM.apk
+          ls -lh THE-TANK-AMBATUKAM.apk
+          unzip -l THE-TANK-AMBATUKAM.apk | grep -E "assets/public/(index.html|three.min.js)"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: THE-TANK-AMBATUKAM
+          path: THE-TANK-AMBATUKAM.apk
+          if-no-files-found: error
